@@ -233,8 +233,25 @@ class GaussianSplatting2D(nn.Module):
             else:
                 selected = np.random.choice(self.num_pixels, self.num_gaussians, replace=False, p=None)
                 self.xy.copy_(self.pixel_xy.detach().clone()[selected])
-            # Scale
-            self.scale.fill_(self.init_scale if self.disable_inverse_scale else 1.0/self.init_scale)
+            # Scale + Rotation from structure tensor
+            if self.init_mode == 'gradient':
+                theta, lam1, lam2 = self._sample_structure_at_positions(self.xy.detach())
+
+                self.rot.copy_(theta.unsqueeze(1))
+
+                anisotropy = torch.sqrt(lam1 / (lam2 + 1e-6)).clamp(1.0, 6.0)
+                base = self.init_scale if self.disable_inverse_scale else 1.0 / self.init_scale
+                s_major = base * anisotropy
+                s_minor = base / anisotropy
+                if self.disable_inverse_scale:
+                    self.scale[:, 0] = s_major.clamp(1.0, 30.0)
+                    self.scale[:, 1] = s_minor.clamp(1.0, 30.0)
+                else:
+                    self.scale[:, 0] = (1.0 / s_major).clamp(1.0/30.0, 1.0)
+                    self.scale[:, 1] = (1.0 / s_minor).clamp(1.0/30.0, 1.0)
+            else:
+                self.scale.fill_(self.init_scale if self.disable_inverse_scale else 1.0/self.init_scale)
+                # self.rot already zeroed in _init_gaussians
             # Feature
             if not self.disable_color_init:
                 self.feat.copy_(self._get_target_features(positions=self.xy).detach().clone())
@@ -254,6 +271,52 @@ class GaussianSplatting2D(nn.Module):
         self.image_gradients = g_norm / g_norm.sum()
         self.worklog.info("Image gradient map successfully saved")
         self.worklog.info("***********************************************")
+        self._build_structure_tensor(gx, gy)
+
+    def _build_structure_tensor(self, gx: np.ndarray, gy: np.ndarray):
+        """
+        Computes J = [[Jxx, Jxy],[Jxy, Jyy]] locally averaged, then extracts
+        per-pixel orientation (theta) and eigenvalue ratio for scale anisotropy.
+        Runs ONCE at init. Zero training overhead.
+        """
+        gx_t = torch.from_numpy(gx).to(dtype=self.dtype, device=self.device)
+        gy_t = torch.from_numpy(gy).to(dtype=self.dtype, device=self.device)
+
+        gx_t = gx_t.unsqueeze(0).unsqueeze(0)   # [1,1,H,W]
+        gy_t = gy_t.unsqueeze(0).unsqueeze(0)
+
+        k = 5
+        Jxx = gaussian_blur(gx_t * gx_t, kernel_size=k).squeeze()   # [H,W]
+        Jxy = gaussian_blur(gx_t * gy_t, kernel_size=k).squeeze()
+        Jyy = gaussian_blur(gy_t * gy_t, kernel_size=k).squeeze()
+
+        trace = Jxx + Jyy
+        det   = Jxx * Jyy - Jxy * Jxy
+        disc  = torch.sqrt(torch.clamp(0.25 * trace**2 - det, min=0.0))
+        self.st_lambda1 = (0.5 * trace + disc).unsqueeze(0).unsqueeze(0)  # [1,1,H,W]
+        self.st_lambda2 = (0.5 * trace - disc).unsqueeze(0).unsqueeze(0)
+
+        self.st_theta = (0.5 * torch.atan2(2.0 * Jxy, Jxx - Jyy)
+                         ).unsqueeze(0).unsqueeze(0)                       # [1,1,H,W]
+
+    def _sample_structure_at_positions(self, positions: torch.Tensor):
+        """
+        Bilinearly sample structure tensor fields at normalized [0,1]^2 positions.
+
+        Args:
+            positions: [N, 2] float tensor, values in [0, 1]
+
+        Returns:
+            theta   : [N] rotation angle (radians), edge orientation
+            lambda1 : [N] major eigenvalue
+            lambda2 : [N] minor eigenvalue
+        """
+        grid = (positions * 2.0 - 1.0)[None, None, ...]   # [1,1,N,2]
+
+        def _sample(field):
+            return F.grid_sample(field, grid, align_corners=False).squeeze()  # [N]
+
+        return _sample(self.st_theta), _sample(self.st_lambda1), _sample(self.st_lambda2)
 
     def _compute_smap(self, path):
         smap = get_smap(torch.pow(self.gt_images.detach().clone(), 1.0/self.gamma), path, self.smap_filter_size)
@@ -415,6 +478,19 @@ class GaussianSplatting2D(nn.Module):
             begin = perf_counter()
             self._get_total_loss(images)
             self.total_loss.backward()
+
+            # Riemannian preconditioner for scale — grad_R(s) = s^2 * grad_E(s)
+            # Converts Euclidean Adam gradient to Riemannian gradient on SPD manifold.
+            # Steps shrink quadratically as eigenvalue → 0; no clamping needed.
+            # Runtime cost: one element-wise multiply on [N,2] — microseconds.
+            with torch.no_grad():
+                if self.scale.grad is not None:
+                    if self.disable_inverse_scale:
+                        s_actual = self.scale.detach().clamp(min=1e-4)
+                    else:
+                        s_actual = (1.0 / self.scale.detach().clamp(min=1e-4))
+                    self.scale.grad.mul_(s_actual ** 2)
+
             self.optimizer.step()
             self.total_time_accum += (perf_counter() - begin + render_time)
             # Logging
@@ -562,10 +638,22 @@ class GaussianSplatting2D(nn.Module):
         selected = np.random.choice(self.num_pixels, add_num, replace=False, p=sample_prob)
         # New Gaussians
         new_xy = self.pixel_xy.detach().clone()[selected]
-        new_scale = torch.ones(add_num, 2, dtype=self.dtype, device=self.device)
-        init_scale = self.init_scale
-        new_scale.fill_(init_scale if self.disable_inverse_scale else 1.0/init_scale)
-        new_rot = torch.zeros(add_num, 1, dtype=self.dtype, device=self.device)
+        if self.init_mode == 'gradient' and hasattr(self, 'st_theta'):
+            theta, lam1, lam2 = self._sample_structure_at_positions(new_xy.detach())
+            new_rot = theta.unsqueeze(1)
+            anisotropy = torch.sqrt(lam1 / (lam2 + 1e-6)).clamp(1.0, 6.0)
+            init_scale = self.init_scale
+            base = init_scale if self.disable_inverse_scale else 1.0 / init_scale
+            s_major = base * anisotropy
+            s_minor = base / anisotropy
+            new_scale = torch.stack([s_major, s_minor], dim=1)
+            if not self.disable_inverse_scale:
+                new_scale = (1.0 / new_scale.clamp(min=1.0/30.0)).clamp(max=30.0)
+        else:
+            new_scale = torch.ones(add_num, 2, dtype=self.dtype, device=self.device)
+            init_scale = self.init_scale
+            new_scale.fill_(init_scale if self.disable_inverse_scale else 1.0/init_scale)
+            new_rot = torch.zeros(add_num, 1, dtype=self.dtype, device=self.device)
         new_feat = diff_map.permute(1, 2, 0).reshape(-1, self.feat_dim)[selected]
         new_vis_feat = torch.rand_like(new_feat)
         # Old Gaussians
